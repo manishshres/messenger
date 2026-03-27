@@ -34,11 +34,12 @@
  */
 
 const { IMessageSDK } = require("@photon-ai/imessage-kit");
+const http = require("http");
 
 const BRODY_API = process.env.BRODY_API_URL || "http://localhost:8000";
+const OUTBOUND_PORT = parseInt(process.env.OUTBOUND_PORT || "3000", 10);
 
 const sdk = new IMessageSDK({ debug: false });
-
 // phone → UUID cache — avoids a DB lookup on every message
 // Cleared on 404 from POST /message so stale entries self-heal
 const userCache = new Map();
@@ -87,7 +88,9 @@ async function resolveUser(phone) {
 
   const user = await res.json();
   userCache.set(phone, user.id);
-  console.log(`[${phone}] resolved user_id=${user.id} type=${user.user_type} active=${user.is_active} banned=${user.is_banned}`);
+  console.log(
+    `[${phone}] resolved user_id=${user.id} type=${user.user_type} active=${user.is_active} banned=${user.is_banned}`,
+  );
   return user.id;
 }
 
@@ -111,9 +114,9 @@ async function forwardToBrody(userId, text) {
  * Maps backend category to a log label for clarity.
  */
 const CATEGORY_LABEL = {
-  stop:     "STOP-FLOW",
-  banned:   "BANNED",
-  general:  "GENERAL",
+  stop: "STOP-FLOW",
+  banned: "BANNED",
+  general: "GENERAL",
 };
 
 async function sendReplies(phone, replies, category) {
@@ -140,8 +143,8 @@ async function handleMessage(msg) {
   if (msg.isFromMe) return;
 
   const phone = msg.sender;
-  const text  = (msg.text || "").trim();
-  const ts    = new Date().toISOString();
+  const text = (msg.text || "").trim();
+  const ts = new Date().toISOString();
 
   console.log(`[${ts}] ← ${phone}: ${text}`);
 
@@ -161,11 +164,13 @@ async function handleMessage(msg) {
   } catch (err) {
     if (err.status === 404) {
       // stale cache — user was deleted while the process was running
-      console.warn(`[${phone}] stale UUID ${userId}, clearing cache and retrying`);
+      console.warn(
+        `[${phone}] stale UUID ${userId}, clearing cache and retrying`,
+      );
       userCache.delete(phone);
       try {
-        userId = await resolveUser(phone);  // will create a fresh account
-        data   = await forwardToBrody(userId, text);
+        userId = await resolveUser(phone); // will create a fresh account
+        data = await forwardToBrody(userId, text);
       } catch (retryErr) {
         console.error(`[${phone}] retry failed: ${retryErr.message}`);
         return;
@@ -196,11 +201,61 @@ async function handleMessage(msg) {
   await sendReplies(phone, replies, category);
 }
 
+// ── Outbound HTTP server ──────────────────────────────────────────────────────
+// Accepts POST /outbound { phone, message } from the backend (runs on a
+// different machine) and delivers the message via iMessage.
+
+function startOutboundServer() {
+  const server = http.createServer(async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/outbound") {
+      res.writeHead(404).end();
+      return;
+    }
+
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", async () => {
+      let payload;
+      try {
+        payload = JSON.parse(body);
+      } catch {
+        res.writeHead(400).end(JSON.stringify({ error: "invalid JSON" }));
+        return;
+      }
+
+      const { phone, message } = payload;
+      if (!phone || !message) {
+        res
+          .writeHead(422)
+          .end(JSON.stringify({ error: "phone and message required" }));
+        return;
+      }
+
+      try {
+        await sdk.send(phone, message);
+        console.log(`[${phone}] [OUTBOUND] sent: ${message}`);
+        res.writeHead(200).end(JSON.stringify({ ok: true }));
+      } catch (err) {
+        console.error(`[${phone}] [OUTBOUND] send failed: ${err.message}`);
+        res.writeHead(500).end(JSON.stringify({ error: err.message }));
+      }
+    });
+  });
+
+  server.listen(OUTBOUND_PORT, () => {
+    console.log(`outbound server listening on port ${OUTBOUND_PORT}`);
+  });
+}
+
 // ── Boot ─────────────────────────────────────────────────────────────────────
 
 async function main() {
   console.log(`brody messenger starting`);
   console.log(`api → ${BRODY_API}`);
+
+  startOutboundServer();
 
   await sdk.startWatching({
     onDirectMessage: handleMessage,
